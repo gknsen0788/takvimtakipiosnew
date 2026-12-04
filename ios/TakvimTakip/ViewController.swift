@@ -329,26 +329,100 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
 }
 
 // =========================================================================
+// MARK: - Background Vision OCR Processor (Non-Isolated, Thread-Safe)
+// =========================================================================
+private final class TcknFrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+
+    private var isProcessingFrame = false
+    private let tcknRegex = try? NSRegularExpression(pattern: "(?<!\\d)([1-9]\\d{10})(?!\\d)", options: [])
+    var onTcknFound: ((String) -> Void)?
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if isProcessingFrame { return }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        isProcessingFrame = true
+
+        let request = VNRecognizeTextRequest { [weak self] req, _ in
+            defer { self?.isProcessingFrame = false }
+            guard let self = self,
+                  let observations = req.results as? [VNRecognizedTextObservation] else { return }
+
+            var combinedText = ""
+            for obs in observations {
+                if let top = obs.topCandidates(1).first {
+                    combinedText += top.string + "\n"
+                }
+            }
+            if !combinedText.isEmpty, let validTckn = self.extractValidTckn(from: combinedText) {
+                self.onTcknFound?(validTckn)
+            }
+        }
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            isProcessingFrame = false
+        }
+    }
+
+    private func extractValidTckn(from rawText: String) -> String? {
+        guard let regex = tcknRegex else { return nil }
+        let nsRange = NSRange(rawText.startIndex..<rawText.endIndex, in: rawText)
+        let matches = regex.matches(in: rawText, options: [], range: nsRange)
+
+        for match in matches {
+            if let range = Range(match.range(at: 1), in: rawText) {
+                let candidate = String(rawText[range])
+                if Self.isValidTckn(candidate) {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    static func isValidTckn(_ tckn: String) -> Bool {
+        let chars = Array(tckn)
+        if chars.count != 11 || chars[0] == "0" { return false }
+        var d: [Int] = []
+        d.reserveCapacity(11)
+        for c in chars {
+            guard let digit = c.wholeNumberValue else { return false }
+            d.append(digit)
+        }
+        let oddSum = d[0] + d[2] + d[4] + d[6] + d[8]
+        let evenSum = d[1] + d[3] + d[5] + d[7]
+        var tenth = ((oddSum * 7) - evenSum) % 10
+        if tenth < 0 { tenth += 10 }
+        if tenth != d[9] { return false }
+        let total = d[0..<10].reduce(0, +)
+        return (total % 10) == d[10]
+    }
+}
+
+// =========================================================================
 // MARK: - Native iOS Continuous T.C. Kimlik Card Scanner (Vision OCR)
 // =========================================================================
-class IdScannerViewController: UIViewController, AVCaptureVideoDataOutputSampleBufferDelegate {
+class IdScannerViewController: UIViewController {
 
     var onComplete: (([String]) -> Void)?
 
     private let captureSession = AVCaptureSession()
     private let videoOutputQueue = DispatchQueue(label: "com.takvimtakip.idscanner.videoQueue", qos: .userInitiated)
+    private let frameProcessor = TcknFrameProcessor()
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var videoDevice: AVCaptureDevice?
     private var torchEnabled = false
 
-    private var isProcessingFrame = false
     private var scannedTckns: [String] = []
     private var scannedSet: Set<String> = []
     private var lastCandidateTckn: String?
     private var consecutiveMatchCount = 0
     private var lastDuplicateNoticeTime: TimeInterval = 0
-
-    private let tcknRegex = try? NSRegularExpression(pattern: "(?<!\\d)([1-9]\\d{10})(?!\\d)", options: [])
 
     // UI Elements
     private let previewContainer = UIView()
@@ -372,6 +446,11 @@ class IdScannerViewController: UIViewController, AVCaptureVideoDataOutputSampleB
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        frameProcessor.onTcknFound = { [weak self] tckn in
+            DispatchQueue.main.async {
+                self?.handleDetectedTckn(tckn)
+            }
+        }
         buildUI()
         setupCamera()
     }
@@ -383,8 +462,9 @@ class IdScannerViewController: UIViewController, AVCaptureVideoDataOutputSampleB
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        videoOutputQueue.async { [weak self] in
-            if let session = self?.captureSession, !session.isRunning {
+        let session = captureSession
+        videoOutputQueue.async {
+            if !session.isRunning {
                 session.startRunning()
             }
         }
@@ -393,8 +473,9 @@ class IdScannerViewController: UIViewController, AVCaptureVideoDataOutputSampleB
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         setTorch(false)
-        videoOutputQueue.async { [weak self] in
-            if let session = self?.captureSession, session.isRunning {
+        let session = captureSession
+        videoOutputQueue.async {
+            if session.isRunning {
                 session.stopRunning()
             }
         }
@@ -437,12 +518,18 @@ class IdScannerViewController: UIViewController, AVCaptureVideoDataOutputSampleB
         topBar.addSubview(titleLabel)
 
         btnTorch.translatesAutoresizingMaskIntoConstraints = false
-        btnTorch.setTitle("Fener", for: .normal)
-        btnTorch.setTitleColor(.white, for: .normal)
-        btnTorch.titleLabel?.font = .systemFont(ofSize: 12, weight: .bold)
-        btnTorch.backgroundColor = UIColor.white.withAlphaComponent(0.2)
-        btnTorch.layer.cornerRadius = 18
-        btnTorch.contentEdgeInsets = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        var torchConfig = UIButton.Configuration.filled()
+        torchConfig.title = "Fener"
+        torchConfig.baseForegroundColor = .white
+        torchConfig.baseBackgroundColor = UIColor.white.withAlphaComponent(0.2)
+        torchConfig.cornerStyle = .capsule
+        torchConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
+        torchConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            outgoing.font = .systemFont(ofSize: 12, weight: .bold)
+            return outgoing
+        }
+        btnTorch.configuration = torchConfig
         btnTorch.addTarget(self, action: #selector(handleToggleTorch), for: .touchUpInside)
         topBar.addSubview(btnTorch)
 
@@ -557,7 +644,6 @@ class IdScannerViewController: UIViewController, AVCaptureVideoDataOutputSampleB
         videoDevice = device
         captureSession.addInput(input)
 
-        // Enable continuous auto-focus
         if device.isFocusModeSupported(.continuousAutoFocus) {
             try? device.lockForConfiguration()
             device.focusMode = .continuousAutoFocus
@@ -566,7 +652,7 @@ class IdScannerViewController: UIViewController, AVCaptureVideoDataOutputSampleB
 
         let videoOutput = AVCaptureVideoDataOutput()
         videoOutput.alwaysDiscardsLateVideoFrames = true
-        videoOutput.setSampleBufferDelegate(self, queue: videoOutputQueue)
+        videoOutput.setSampleBufferDelegate(frameProcessor, queue: videoOutputQueue)
         if captureSession.canAddOutput(videoOutput) {
             captureSession.addOutput(videoOutput)
         }
@@ -585,7 +671,7 @@ class IdScannerViewController: UIViewController, AVCaptureVideoDataOutputSampleB
         do {
             try device.lockForConfiguration()
             if enabled {
-                try device.setTorchModeOn(level: AVCaptureDevice.maxAvailableTorchLevel)
+                try device.setTorchModeOn(level: 1.0)
             } else {
                 device.torchMode = .off
             }
@@ -600,10 +686,12 @@ class IdScannerViewController: UIViewController, AVCaptureVideoDataOutputSampleB
         guard let device = videoDevice, device.hasTorch else { return }
         let nextState = !torchEnabled
         setTorch(nextState)
-        btnTorch.setTitle(torchEnabled ? "Fener Açık" : "Fener", for: .normal)
-        btnTorch.backgroundColor = torchEnabled
+        var torchConfig = btnTorch.configuration ?? UIButton.Configuration.filled()
+        torchConfig.title = torchEnabled ? "Fener Açık" : "Fener"
+        torchConfig.baseBackgroundColor = torchEnabled
             ? UIColor(red: 0xd9/255.0, green: 0x77/255.0, blue: 0x06/255.0, alpha: 1.0)
             : UIColor.white.withAlphaComponent(0.2)
+        btnTorch.configuration = torchConfig
     }
 
     @objc private func handleClose() {
@@ -617,109 +705,37 @@ class IdScannerViewController: UIViewController, AVCaptureVideoDataOutputSampleB
         }
     }
 
-    // MARK: - AVCaptureVideoDataOutputSampleBufferDelegate
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        if isProcessingFrame { return }
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-
-        isProcessingFrame = true
-
-        let request = VNRecognizeTextRequest { [weak self] req, _ in
-            defer { self?.isProcessingFrame = false }
-            guard let self = self,
-                  let observations = req.results as? [VNRecognizedTextObservation] else { return }
-
-            var combinedText = ""
-            for obs in observations {
-                if let top = obs.topCandidates(1).first {
-                    combinedText += top.string + "\n"
-                }
+    private func handleDetectedTckn(_ tckn: String) {
+        if scannedSet.contains(tckn) {
+            let now = Date().timeIntervalSince1970
+            if now - lastDuplicateNoticeTime > 2.0 {
+                lastDuplicateNoticeTime = now
+                statusBanner.text = "Bu kimlik zaten eklendi (\(tckn)) — Sıradakini gösterin"
+                statusBanner.backgroundColor = UIColor(red: 0xb4/255.0, green: 0x53/255.0, blue: 0x09/255.0, alpha: 1.0)
             }
-            if !combinedText.isEmpty {
-                self.processRecognizedText(combinedText)
-            }
-        }
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = false
-
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            isProcessingFrame = false
-        }
-    }
-
-    private func processRecognizedText(_ rawText: String) {
-        guard let regex = tcknRegex else { return }
-        let nsRange = NSRange(rawText.startIndex..<rawText.endIndex, in: rawText)
-        let matches = regex.matches(in: rawText, options: [], range: nsRange)
-
-        var foundValid: String?
-        for match in matches {
-            if let range = Range(match.range(at: 1), in: rawText) {
-                let candidate = String(rawText[range])
-                if IdScannerViewController.isValidTckn(candidate) {
-                    foundValid = candidate
-                    break
-                }
-            }
+            return
         }
 
-        guard let tckn = foundValid else { return }
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-
-            if self.scannedSet.contains(tckn) {
-                let now = Date().timeIntervalSince1970
-                if now - self.lastDuplicateNoticeTime > 2.0 {
-                    self.lastDuplicateNoticeTime = now
-                    self.statusBanner.text = "Bu kimlik zaten eklendi (\(tckn)) — Sıradakini gösterin"
-                    self.statusBanner.backgroundColor = UIColor(red: 0xb4/255.0, green: 0x53/255.0, blue: 0x09/255.0, alpha: 1.0)
-                }
-                return
-            }
-
-            // 2-frame consecutive stability check
-            if tckn == self.lastCandidateTckn {
-                self.consecutiveMatchCount += 1
-            } else {
-                self.lastCandidateTckn = tckn
-                self.consecutiveMatchCount = 1
-            }
-
-            if self.consecutiveMatchCount >= 2 {
-                self.lastCandidateTckn = nil
-                self.consecutiveMatchCount = 0
-                self.scannedSet.insert(tckn)
-                self.scannedTckns.append(tckn)
-                self.lastDuplicateNoticeTime = Date().timeIntervalSince1970
-
-                self.triggerFeedback()
-                self.statusBanner.text = "✓ \(tckn) eklendi! Sıradaki kimliği gösterin..."
-                self.statusBanner.backgroundColor = UIColor(red: 0x05/255.0, green: 0x96/255.0, blue: 0x69/255.0, alpha: 1.0)
-                self.refreshChipsUI()
-            }
+        // 2-frame consecutive stability check
+        if tckn == lastCandidateTckn {
+            consecutiveMatchCount += 1
+        } else {
+            lastCandidateTckn = tckn
+            consecutiveMatchCount = 1
         }
-    }
 
-    static func isValidTckn(_ tckn: String) -> Bool {
-        let chars = Array(tckn)
-        if chars.count != 11 || chars[0] == "0" { return false }
-        var d: [Int] = []
-        d.reserveCapacity(11)
-        for c in chars {
-            guard let digit = c.wholeNumberValue else { return false }
-            d.append(digit)
+        if consecutiveMatchCount >= 2 {
+            lastCandidateTckn = nil
+            consecutiveMatchCount = 0
+            scannedSet.insert(tckn)
+            scannedTckns.append(tckn)
+            lastDuplicateNoticeTime = Date().timeIntervalSince1970
+
+            triggerFeedback()
+            statusBanner.text = "✓ \(tckn) eklendi! Sıradaki kimliği gösterin..."
+            statusBanner.backgroundColor = UIColor(red: 0x05/255.0, green: 0x96/255.0, blue: 0x69/255.0, alpha: 1.0)
+            refreshChipsUI()
         }
-        let oddSum = d[0] + d[2] + d[4] + d[6] + d[8]
-        let evenSum = d[1] + d[3] + d[5] + d[7]
-        var tenth = ((oddSum * 7) - evenSum) % 10
-        if tenth < 0 { tenth += 10 }
-        if tenth != d[9] { return false }
-        let total = d[0..<10].reduce(0, +)
-        return (total % 10) == d[10]
     }
 
     private func triggerFeedback() {
@@ -749,14 +765,20 @@ class IdScannerViewController: UIViewController, AVCaptureVideoDataOutputSampleB
 
         for (idx, tc) in scannedTckns.enumerated() {
             let chipBtn = UIButton(type: .system)
-            chipBtn.setTitle("#\(idx + 1)  \(tc)  ✕", for: .normal)
-            chipBtn.setTitleColor(.white, for: .normal)
-            chipBtn.titleLabel?.font = .monospacedSystemFont(ofSize: 12, weight: .bold)
-            chipBtn.backgroundColor = UIColor(red: 0x1e/255.0, green: 0x29/255.0, blue: 0x3b/255.0, alpha: 1.0)
-            chipBtn.layer.cornerRadius = 10
-            chipBtn.layer.borderWidth = 1
-            chipBtn.layer.borderColor = UIColor(red: 0x63/255.0, green: 0x66/255.0, blue: 0xf1/255.0, alpha: 1.0).cgColor
-            chipBtn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+            var chipConfig = UIButton.Configuration.filled()
+            chipConfig.title = "#\(idx + 1)  \(tc)  ✕"
+            chipConfig.baseForegroundColor = .white
+            chipConfig.baseBackgroundColor = UIColor(red: 0x1e/255.0, green: 0x29/255.0, blue: 0x3b/255.0, alpha: 1.0)
+            chipConfig.background.cornerRadius = 10
+            chipConfig.background.strokeColor = UIColor(red: 0x63/255.0, green: 0x66/255.0, blue: 0xf1/255.0, alpha: 1.0)
+            chipConfig.background.strokeWidth = 1
+            chipConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
+            chipConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var outgoing = incoming
+                outgoing.font = .monospacedSystemFont(ofSize: 12, weight: .bold)
+                return outgoing
+            }
+            chipBtn.configuration = chipConfig
             chipBtn.tag = idx
             chipBtn.addTarget(self, action: #selector(handleRemoveChip(_:)), for: .touchUpInside)
             chipsStackView.addArrangedSubview(chipBtn)
