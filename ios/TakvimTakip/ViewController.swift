@@ -51,6 +51,11 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
                     try {
                         window.webkit.messageHandlers.startTcknScanner.postMessage("");
                     } catch(e) {}
+                },
+                startPassportScanner: function() {
+                    try {
+                        window.webkit.messageHandlers.startPassportScanner.postMessage("");
+                    } catch(e) {}
                 }
             };
         }
@@ -61,6 +66,7 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
         contentController.add(self, name: "setUserId")
         contentController.add(self, name: "logout")
         contentController.add(self, name: "startTcknScanner")
+        contentController.add(self, name: "startPassportScanner")
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
@@ -157,22 +163,26 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
             OneSignal.logout()
         } else if message.name == "startTcknScanner" {
             DispatchQueue.main.async { [weak self] in
-                self?.launchIdScannerWithPermissionCheck()
+                self?.launchIdScannerWithPermissionCheck(mode: .tckn)
+            }
+        } else if message.name == "startPassportScanner" {
+            DispatchQueue.main.async { [weak self] in
+                self?.launchIdScannerWithPermissionCheck(mode: .passport)
             }
         }
     }
 
-    // MARK: - Native T.C. Kimlik Card Scanner (Vision + AVFoundation)
-    private func launchIdScannerWithPermissionCheck() {
+    // MARK: - Native T.C. Kimlik & Passport Scanner (Vision + AVFoundation)
+    private func launchIdScannerWithPermissionCheck(mode: IdScanMode) {
         let status = AVCaptureDevice.authorizationStatus(for: .video)
         switch status {
         case .authorized:
-            presentIdScanner()
+            presentIdScanner(mode: mode)
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 DispatchQueue.main.async {
                     if granted {
-                        self?.presentIdScanner()
+                        self?.presentIdScanner(mode: mode)
                     } else {
                         self?.showCameraPermissionAlert()
                     }
@@ -186,7 +196,7 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
     private func showCameraPermissionAlert() {
         let alert = UIAlertController(
             title: "Kamera İzni Gerekli",
-            message: "T.C. kimlik kartı taramak için Ayarlar'dan kamera erişimine izin vermeniz gerekiyor.",
+            message: "Kimlik veya pasaport taramak için Ayarlar'dan kamera erişimine izin vermeniz gerekiyor.",
             preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: "İptal", style: .cancel))
@@ -198,14 +208,24 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
         present(alert, animated: true)
     }
 
-    private func presentIdScanner() {
-        let scannerVC = IdScannerViewController()
+    private func presentIdScanner(mode: IdScanMode) {
+        let scannerVC = IdScannerViewController(mode: mode)
         scannerVC.modalPresentationStyle = .fullScreen
         scannerVC.onComplete = { [weak self] tckns in
             guard let self = self, !tckns.isEmpty else { return }
             if let data = try? JSONSerialization.data(withJSONObject: tckns),
                let jsonStr = String(data: data, encoding: .utf8) {
                 let js = "if (typeof window.onNativeTcknsScanned === 'function') { window.onNativeTcknsScanned(\(jsonStr)); }"
+                DispatchQueue.main.async {
+                    self.webView.evaluateJavaScript(js, completionHandler: nil)
+                }
+            }
+        }
+        scannerVC.onPassportComplete = { [weak self] passportDict in
+            guard let self = self else { return }
+            if let data = try? JSONSerialization.data(withJSONObject: passportDict),
+               let jsonStr = String(data: data, encoding: .utf8) {
+                let js = "if (typeof window.onNativePassportScanned === 'function') { window.onNativePassportScanned(\(jsonStr)); }"
                 DispatchQueue.main.async {
                     self.webView.evaluateJavaScript(js, completionHandler: nil)
                 }
@@ -328,14 +348,26 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
     }
 }
 
+enum IdScanMode {
+    case tckn
+    case passport
+}
+
 // =========================================================================
 // MARK: - Background Vision OCR Processor (Non-Isolated, Thread-Safe)
 // =========================================================================
 private final class TcknFrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
 
+    let mode: IdScanMode
     private var isProcessingFrame = false
     private let tcknRegex = try? NSRegularExpression(pattern: "(?<!\\d)([1-9]\\d{10})(?!\\d)", options: [])
     var onTcknFound: ((String) -> Void)?
+    var onPassportFound: (([String: String]) -> Void)?
+
+    init(mode: IdScanMode) {
+        self.mode = mode
+        super.init()
+    }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if isProcessingFrame { return }
@@ -354,8 +386,16 @@ private final class TcknFrameProcessor: NSObject, AVCaptureVideoDataOutputSample
                     combinedText += top.string + "\n"
                 }
             }
-            if !combinedText.isEmpty, let validTckn = self.extractValidTckn(from: combinedText) {
-                self.onTcknFound?(validTckn)
+            guard !combinedText.isEmpty else { return }
+
+            if self.mode == .passport {
+                if let passport = self.extractValidPassport(from: combinedText) {
+                    self.onPassportFound?(passport)
+                }
+            } else {
+                if let validTckn = self.extractValidTckn(from: combinedText) {
+                    self.onTcknFound?(validTckn)
+                }
             }
         }
         request.recognitionLevel = .accurate
@@ -367,6 +407,166 @@ private final class TcknFrameProcessor: NSObject, AVCaptureVideoDataOutputSample
         } catch {
             isProcessingFrame = false
         }
+    }
+
+    private func extractValidPassport(from rawText: String) -> [String: String]? {
+        let rawLines = rawText.components(separatedBy: .newlines)
+        var candidates: [String] = []
+        for line in rawLines {
+            var cleaned = line.uppercased()
+                .replacingOccurrences(of: " ", with: "")
+                .replacingOccurrences(of: "«", with: "<")
+                .replacingOccurrences(of: "»", with: "<")
+                .replacingOccurrences(of: "‹", with: "<")
+                .replacingOccurrences(of: "›", with: "<")
+            cleaned = cleaned.filter { ($0 >= "A" && $0 <= "Z") || ($0 >= "0" && $0 <= "9") || $0 == "<" }
+            if cleaned.count >= 36 {
+                candidates.append(cleaned)
+            }
+        }
+
+        guard candidates.count >= 2 else { return nil }
+        for i in 0..<(candidates.count - 1) {
+            let l1 = candidates[i]
+            let l2 = candidates[i + 1]
+            if !l1.hasPrefix("P") { continue }
+            if let parsed = Self.parseTd3Pair(l1Raw: l1, l2Raw: l2) {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    private static func parseTd3Pair(l1Raw: String, l2Raw: String) -> [String: String]? {
+        guard l1Raw.count >= 40, l2Raw.count >= 42 else { return nil }
+        let l1 = padOrTrim(l1Raw, to: 44)
+        let l2 = padOrTrim(l2Raw, to: 44)
+        let l1Chars = Array(l1)
+        let l2Chars = Array(l2)
+        guard l1Chars.count == 44, l2Chars.count == 44, l1Chars[0] == "P" else { return nil }
+
+        let docNumField = String(l2Chars[0..<9])
+        let docCheckChar = normalizeDigitChar(l2Chars[9])
+        let nationalityRaw = String(l2Chars[10..<13])
+        let dobRaw = normalizeDigitsOnly(String(l2Chars[13..<19]))
+        let dobCheckChar = normalizeDigitChar(l2Chars[19])
+        let expRaw = normalizeDigitsOnly(String(l2Chars[21..<27]))
+        let expCheckChar = normalizeDigitChar(l2Chars[27])
+
+        // Verify ALL 3 ICAO check digits (Doc No + DOB + Expiry)
+        guard isValidMrzCheckDigit(docNumField, expected: docCheckChar),
+              isValidMrzCheckDigit(dobRaw, expected: dobCheckChar),
+              isValidMrzCheckDigit(expRaw, expected: expCheckChar) else {
+            return nil
+        }
+
+        let dobChars = Array(dobRaw)
+        guard dobChars.count == 6,
+              let yy = Int(String(dobChars[0..<2])),
+              let mm = Int(String(dobChars[2..<4])),
+              let dd = Int(String(dobChars[4..<6])),
+              mm >= 1, mm <= 12, dd >= 1, dd <= 31 else {
+            return nil
+        }
+
+        let currentYy = Calendar.current.component(.year, from: Date()) % 100
+        let yyyy = (yy > currentYy) ? (1900 + yy) : (2000 + yy)
+        let birthDate = String(format: "%04d-%02d-%02d", yyyy, mm, dd)
+
+        let passportNo = docNumField.replacingOccurrences(of: "<", with: "").trimmingCharacters(in: .whitespaces)
+        guard passportNo.count >= 4 else { return nil }
+
+        var nat = nationalityRaw.replacingOccurrences(of: "<", with: "").trimmingCharacters(in: .whitespaces)
+        if nat == "D" { nat = "DEU" }
+        if nat.isEmpty {
+            let issuing = String(l1Chars[2..<5]).replacingOccurrences(of: "<", with: "").trimmingCharacters(in: .whitespaces)
+            nat = (issuing == "D") ? "DEU" : issuing
+        }
+
+        // Clean OCR misread '<' as C/K/E/L inside filler chevrons
+        var nameSection = String(l1Chars[5..<44])
+        nameSection = nameSection.replacingOccurrences(of: "<[CKEL]<", with: "<<<", options: .regularExpression)
+        nameSection = nameSection.replacingOccurrences(of: "<<[CKEL<]+$", with: "<<<<<<", options: .regularExpression)
+
+        guard nameSection.contains("<<") else { return nil }
+        let nameParts = nameSection.components(separatedBy: "<<")
+        let surname = cleanMrzName(nameParts.first ?? "")
+        let givenNames = cleanMrzName(nameParts.count > 1 ? nameParts[1] : "")
+        guard isPlausibleName(surname), isPlausibleName(givenNames) else { return nil }
+
+        return [
+            "belge_no": passportNo,
+            "ulke": nat,
+            "ad": givenNames,
+            "soyad": surname,
+            "dogum_tarihi": birthDate
+        ]
+    }
+
+    private static func isPlausibleName(_ name: String) -> Bool {
+        if name.count < 2 { return false }
+        let words = name.components(separatedBy: " ").filter { !$0.isEmpty }
+        var hasRealWord = false
+        var singleCharCount = 0
+        for w in words {
+            if w.count >= 2 {
+                hasRealWord = true
+            } else if w.count == 1 {
+                singleCharCount += 1
+            }
+        }
+        return hasRealWord && singleCharCount < 2
+    }
+
+    private static func padOrTrim(_ s: String, to length: Int) -> String {
+        if s.count >= length {
+            return String(s.prefix(length))
+        }
+        return s + String(repeating: "<", count: length - s.count)
+    }
+
+    private static func normalizeDigitChar(_ c: Character) -> Character {
+        switch c {
+        case "O", "Q", "D": return "0"
+        case "I", "L": return "1"
+        case "Z": return "2"
+        case "S": return "5"
+        case "B": return "8"
+        default: return c
+        }
+    }
+
+    private static func normalizeDigitsOnly(_ s: String) -> String {
+        return String(s.map { normalizeDigitChar($0) })
+    }
+
+    private static func cleanMrzName(_ raw: String) -> String {
+        let replaced = raw.replacingOccurrences(of: "<", with: " ")
+        let filtered = replaced.map { ($0 >= "A" && $0 <= "Z") || $0 == " " ? $0 : Character(" ") }
+        return String(filtered)
+            .components(separatedBy: .whitespaces)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    private static func isValidMrzCheckDigit(_ field: String, expected: Character) -> Bool {
+        guard let expectedDigit = expected.wholeNumberValue else { return false }
+        let weights = [7, 3, 1]
+        var sum = 0
+        for (i, c) in field.enumerated() {
+            let val: Int
+            if let d = c.wholeNumberValue {
+                val = d
+            } else if c == "<" {
+                val = 0
+            } else if let ascii = c.asciiValue, ascii >= 65, ascii <= 90 {
+                val = Int(ascii - 65) + 10
+            } else {
+                return false
+            }
+            sum += val * weights[i % 3]
+        }
+        return (sum % 10) == expectedDigit
     }
 
     private func extractValidTckn(from rawText: String) -> String? {
@@ -409,20 +609,37 @@ private final class TcknFrameProcessor: NSObject, AVCaptureVideoDataOutputSample
 // =========================================================================
 class IdScannerViewController: UIViewController {
 
+    private let scanMode: IdScanMode
     var onComplete: (([String]) -> Void)?
+    var onPassportComplete: (([String: String]) -> Void)?
 
     private let captureSession = AVCaptureSession()
     private let videoOutputQueue = DispatchQueue(label: "com.takvimtakip.idscanner.videoQueue", qos: .userInitiated)
-    private let frameProcessor = TcknFrameProcessor()
+    private let frameProcessor: TcknFrameProcessor
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var videoDevice: AVCaptureDevice?
     private var torchEnabled = false
+    private var passportDelivered = false
 
     private var scannedTckns: [String] = []
     private var scannedSet: Set<String> = []
     private var lastCandidateTckn: String?
     private var consecutiveMatchCount = 0
     private var lastDuplicateNoticeTime: TimeInterval = 0
+    private var lastPassportKey: String?
+    private var passportMatchCount = 0
+
+    init(mode: IdScanMode = .tckn) {
+        self.scanMode = mode
+        self.frameProcessor = TcknFrameProcessor(mode: mode)
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        self.scanMode = .tckn
+        self.frameProcessor = TcknFrameProcessor(mode: .tckn)
+        super.init(coder: coder)
+    }
 
     // UI Elements
     private let previewContainer = UIView()
@@ -449,6 +666,11 @@ class IdScannerViewController: UIViewController {
         frameProcessor.onTcknFound = { [weak self] tckn in
             DispatchQueue.main.async {
                 self?.handleDetectedTckn(tckn)
+            }
+        }
+        frameProcessor.onPassportFound = { [weak self] passport in
+            DispatchQueue.main.async {
+                self?.handleDetectedPassport(passport)
             }
         }
         buildUI()
@@ -511,7 +733,7 @@ class IdScannerViewController: UIViewController {
         topBar.addSubview(btnClose)
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.text = "T.C. Kimlik Kartı Tara"
+        titleLabel.text = (scanMode == .passport) ? "Pasaport (MRZ) Tara" : "T.C. Kimlik Kartı Tara"
         titleLabel.textColor = .white
         titleLabel.font = .systemFont(ofSize: 16, weight: .bold)
         titleLabel.textAlignment = .center
@@ -539,7 +761,9 @@ class IdScannerViewController: UIViewController {
         view.addSubview(bottomPanel)
 
         statusBanner.translatesAutoresizingMaskIntoConstraints = false
-        statusBanner.text = "Kimlik kartını (ön veya arka yüz) kameraya tutun"
+        statusBanner.text = (scanMode == .passport)
+            ? "Pasaportun altındaki 2 satırlık MRZ kodunu kameraya tutun"
+            : "Kimlik kartını (ön veya arka yüz) kameraya tutun"
         statusBanner.textColor = .white
         statusBanner.font = .systemFont(ofSize: 13, weight: .bold)
         statusBanner.textAlignment = .center
@@ -567,6 +791,7 @@ class IdScannerViewController: UIViewController {
         btnFinish.backgroundColor = UIColor(red: 0x33/255.0, green: 0x41/255.0, blue: 0x55/255.0, alpha: 1.0)
         btnFinish.layer.cornerRadius = 14
         btnFinish.isEnabled = false
+        btnFinish.isHidden = (scanMode == .passport)
         btnFinish.addTarget(self, action: #selector(handleFinish), for: .touchUpInside)
         bottomPanel.addSubview(btnFinish)
 
@@ -579,9 +804,9 @@ class IdScannerViewController: UIViewController {
             previewContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             previewContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            guideBox.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
-            guideBox.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
-            guideBox.heightAnchor.constraint(equalToConstant: 220),
+            guideBox.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            guideBox.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+            guideBox.heightAnchor.constraint(equalToConstant: scanMode == .passport ? 140 : 220),
             guideBox.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -35),
 
             topBar.topAnchor.constraint(equalTo: view.topAnchor),
@@ -702,6 +927,34 @@ class IdScannerViewController: UIViewController {
         let result = scannedTckns
         dismiss(animated: true) { [weak self] in
             self?.onComplete?(result)
+        }
+    }
+
+    private func handleDetectedPassport(_ passport: [String: String]) {
+        if passportDelivered { return }
+
+        let key = "\(passport["belge_no"] ?? "")|\(passport["ulke"] ?? "")|\(passport["dogum_tarihi"] ?? "")|\(passport["ad"] ?? "")|\(passport["soyad"] ?? "")"
+        if key == lastPassportKey {
+            passportMatchCount += 1
+        } else {
+            lastPassportKey = key
+            passportMatchCount = 1
+        }
+        if passportMatchCount < 2 { return }
+
+        passportDelivered = true
+
+        let displayName = "\(passport["ad"] ?? "") \(passport["soyad"] ?? "")".trimmingCharacters(in: .whitespaces)
+        let docNo = passport["belge_no"] ?? ""
+
+        triggerFeedback()
+        statusBanner.text = "✓ \(displayName) (\(docNo)) okundu!"
+        statusBanner.backgroundColor = UIColor(red: 0x05/255.0, green: 0x96/255.0, blue: 0x69/255.0, alpha: 1.0)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.dismiss(animated: true) {
+                self?.onPassportComplete?(passport)
+            }
         }
     }
 
