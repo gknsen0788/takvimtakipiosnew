@@ -2,7 +2,7 @@ import UIKit
 import OneSignalFramework
 
 @main
-class AppDelegate: UIResponder, UIApplicationDelegate {
+class AppDelegate: UIResponder, UIApplicationDelegate, OSNotificationClickListener {
 
     var window: UIWindow?
     private static let oneSignalAppId = "7c2b7d4b-9b10-4207-85df-a911a52ef70c"
@@ -14,10 +14,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         // OneSignal 5.x Initialization
         OneSignal.initialize(AppDelegate.oneSignalAppId, withLaunchOptions: launchOptions)
 
-        // Handle notification click inside the app instead of Safari
-        OneSignal.Notifications.addClickListener({ event in
-            event.preventDefault()
-        })
+        // Register click listener conforming to OSNotificationClickListener
+        OneSignal.Notifications.addClickListener(self)
 
         // If a user ID was previously persisted, log in immediately
         if let savedUserId = UserDefaults.standard.string(forKey: "takvim_user_id"), !savedUserId.isEmpty {
@@ -33,6 +31,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         }, fallbackToSettings: true)
 
         return true
+    }
+
+    // MARK: - OSNotificationClickListener
+
+    func onClick(event: OSNotificationClickEvent) {
+        NSLog("[OneSignal] Notification clicked: %@", event.notification.notificationId ?? "")
     }
 
     // MARK: UISceneSession Lifecycle
