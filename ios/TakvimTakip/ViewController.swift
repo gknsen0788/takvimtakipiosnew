@@ -1,5 +1,8 @@
 import UIKit
 import WebKit
+import AVFoundation
+import Vision
+import AudioToolbox
 import OneSignalFramework
 
 class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
@@ -43,6 +46,11 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
                     try {
                         window.webkit.messageHandlers.logout.postMessage("");
                     } catch(e) {}
+                },
+                startTcknScanner: function() {
+                    try {
+                        window.webkit.messageHandlers.startTcknScanner.postMessage("");
+                    } catch(e) {}
                 }
             };
         }
@@ -52,6 +60,7 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
         contentController.add(self, name: "swipeRefresh")
         contentController.add(self, name: "setUserId")
         contentController.add(self, name: "logout")
+        contentController.add(self, name: "startTcknScanner")
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
@@ -146,7 +155,63 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
             NSLog("[OneSignal] User logged out")
             UserDefaults.standard.removeObject(forKey: "takvim_user_id")
             OneSignal.logout()
+        } else if message.name == "startTcknScanner" {
+            DispatchQueue.main.async { [weak self] in
+                self?.launchIdScannerWithPermissionCheck()
+            }
         }
+    }
+
+    // MARK: - Native T.C. Kimlik Card Scanner (Vision + AVFoundation)
+    private func launchIdScannerWithPermissionCheck() {
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        switch status {
+        case .authorized:
+            presentIdScanner()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    if granted {
+                        self?.presentIdScanner()
+                    } else {
+                        self?.showCameraPermissionAlert()
+                    }
+                }
+            }
+        default:
+            showCameraPermissionAlert()
+        }
+    }
+
+    private func showCameraPermissionAlert() {
+        let alert = UIAlertController(
+            title: "Kamera İzni Gerekli",
+            message: "T.C. kimlik kartı taramak için Ayarlar'dan kamera erişimine izin vermeniz gerekiyor.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "İptal", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Ayarlara Git", style: .default, handler: { _ in
+            if let settingsUrl = URL(string: UIApplication.openSettingsURLString) {
+                UIApplication.shared.open(settingsUrl)
+            }
+        }))
+        present(alert, animated: true)
+    }
+
+    private func presentIdScanner() {
+        let scannerVC = IdScannerViewController()
+        scannerVC.modalPresentationStyle = .fullScreen
+        scannerVC.onComplete = { [weak self] tckns in
+            guard let self = self, !tckns.isEmpty else { return }
+            if let data = try? JSONSerialization.data(withJSONObject: tckns),
+               let jsonStr = String(data: data, encoding: .utf8) {
+                let js = "if (typeof window.onNativeTcknsScanned === 'function') { window.onNativeTcknsScanned(\(jsonStr)); }"
+                DispatchQueue.main.async {
+                    self.webView.evaluateJavaScript(js, completionHandler: nil)
+                }
+            }
+        }
+        present(scannerVC, animated: true)
     }
 
     // MARK: - WKNavigationDelegate
@@ -260,5 +325,460 @@ class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKSc
         alert.addAction(UIAlertAction(title: "İptal", style: .cancel, handler: { _ in completionHandler(false) }))
         alert.addAction(UIAlertAction(title: "Tamam", style: .default, handler: { _ in completionHandler(true) }))
         present(alert, animated: true)
+    }
+}
+
+// =========================================================================
+// MARK: - Native iOS Continuous T.C. Kimlik Card Scanner (Vision OCR)
+// =========================================================================
+class IdScannerViewController: UIViewController, AVCaptureVideoDataOutputSampleBufferDelegate {
+
+    var onComplete: (([String]) -> Void)?
+
+    private let captureSession = AVCaptureSession()
+    private let videoOutputQueue = DispatchQueue(label: "com.takvimtakip.idscanner.videoQueue", qos: .userInitiated)
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var videoDevice: AVCaptureDevice?
+    private var torchEnabled = false
+
+    private var isProcessingFrame = false
+    private var scannedTckns: [String] = []
+    private var scannedSet: Set<String> = []
+    private var lastCandidateTckn: String?
+    private var consecutiveMatchCount = 0
+    private var lastDuplicateNoticeTime: TimeInterval = 0
+
+    private let tcknRegex = try? NSRegularExpression(pattern: "(?<!\\d)([1-9]\\d{10})(?!\\d)", options: [])
+
+    // UI Elements
+    private let previewContainer = UIView()
+    private let guideBox = UIView()
+    private let topBar = UIView()
+    private let btnClose = UIButton(type: .system)
+    private let titleLabel = UILabel()
+    private let btnTorch = UIButton(type: .system)
+
+    private let bottomPanel = UIView()
+    private let statusBanner = UILabel()
+    private let chipsScrollView = UIScrollView()
+    private let chipsStackView = UIStackView()
+    private let btnFinish = UIButton(type: .system)
+    private var chipsHeightConstraint: NSLayoutConstraint?
+
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        return .lightContent
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        buildUI()
+        setupCamera()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = previewContainer.bounds
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        videoOutputQueue.async { [weak self] in
+            if let session = self?.captureSession, !session.isRunning {
+                session.startRunning()
+            }
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        setTorch(false)
+        videoOutputQueue.async { [weak self] in
+            if let session = self?.captureSession, session.isRunning {
+                session.stopRunning()
+            }
+        }
+    }
+
+    private func buildUI() {
+        // 1. Camera Preview Container
+        previewContainer.translatesAutoresizingMaskIntoConstraints = false
+        previewContainer.backgroundColor = .black
+        view.addSubview(previewContainer)
+
+        // 2. Center Visual Guide Frame (hint only - full frame is scanned)
+        guideBox.translatesAutoresizingMaskIntoConstraints = false
+        guideBox.backgroundColor = .clear
+        guideBox.layer.cornerRadius = 16
+        guideBox.layer.borderWidth = 2
+        guideBox.layer.borderColor = UIColor.white.withAlphaComponent(0.55).cgColor
+        guideBox.isUserInteractionEnabled = false
+        view.addSubview(guideBox)
+
+        // 3. Top Overlay Bar
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+        topBar.backgroundColor = UIColor.black.withAlphaComponent(0.7)
+        view.addSubview(topBar)
+
+        btnClose.translatesAutoresizingMaskIntoConstraints = false
+        btnClose.setTitle("✕", for: .normal)
+        btnClose.setTitleColor(.white, for: .normal)
+        btnClose.titleLabel?.font = .systemFont(ofSize: 18, weight: .bold)
+        btnClose.backgroundColor = UIColor.white.withAlphaComponent(0.2)
+        btnClose.layer.cornerRadius = 20
+        btnClose.addTarget(self, action: #selector(handleClose), for: .touchUpInside)
+        topBar.addSubview(btnClose)
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.text = "T.C. Kimlik Kartı Tara"
+        titleLabel.textColor = .white
+        titleLabel.font = .systemFont(ofSize: 16, weight: .bold)
+        titleLabel.textAlignment = .center
+        topBar.addSubview(titleLabel)
+
+        btnTorch.translatesAutoresizingMaskIntoConstraints = false
+        btnTorch.setTitle("Fener", for: .normal)
+        btnTorch.setTitleColor(.white, for: .normal)
+        btnTorch.titleLabel?.font = .systemFont(ofSize: 12, weight: .bold)
+        btnTorch.backgroundColor = UIColor.white.withAlphaComponent(0.2)
+        btnTorch.layer.cornerRadius = 18
+        btnTorch.contentEdgeInsets = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        btnTorch.addTarget(self, action: #selector(handleToggleTorch), for: .touchUpInside)
+        topBar.addSubview(btnTorch)
+
+        // 4. Bottom Panel
+        bottomPanel.translatesAutoresizingMaskIntoConstraints = false
+        bottomPanel.backgroundColor = UIColor(red: 0x0f/255.0, green: 0x17/255.0, blue: 0x2a/255.0, alpha: 0.92)
+        view.addSubview(bottomPanel)
+
+        statusBanner.translatesAutoresizingMaskIntoConstraints = false
+        statusBanner.text = "Kimlik kartını (ön veya arka yüz) kameraya tutun"
+        statusBanner.textColor = .white
+        statusBanner.font = .systemFont(ofSize: 13, weight: .bold)
+        statusBanner.textAlignment = .center
+        statusBanner.numberOfLines = 2
+        statusBanner.backgroundColor = UIColor.white.withAlphaComponent(0.18)
+        statusBanner.layer.cornerRadius = 12
+        statusBanner.clipsToBounds = true
+        bottomPanel.addSubview(statusBanner)
+
+        chipsScrollView.translatesAutoresizingMaskIntoConstraints = false
+        chipsScrollView.showsHorizontalScrollIndicator = false
+        chipsScrollView.isHidden = true
+        bottomPanel.addSubview(chipsScrollView)
+
+        chipsStackView.translatesAutoresizingMaskIntoConstraints = false
+        chipsStackView.axis = .horizontal
+        chipsStackView.spacing = 8
+        chipsStackView.alignment = .center
+        chipsScrollView.addSubview(chipsStackView)
+
+        btnFinish.translatesAutoresizingMaskIntoConstraints = false
+        btnFinish.setTitle("Kimlik Bekleniyor...", for: .normal)
+        btnFinish.setTitleColor(UIColor(red: 0x94/255.0, green: 0xa3/255.0, blue: 0xb8/255.0, alpha: 1.0), for: .normal)
+        btnFinish.titleLabel?.font = .systemFont(ofSize: 14, weight: .bold)
+        btnFinish.backgroundColor = UIColor(red: 0x33/255.0, green: 0x41/255.0, blue: 0x55/255.0, alpha: 1.0)
+        btnFinish.layer.cornerRadius = 14
+        btnFinish.isEnabled = false
+        btnFinish.addTarget(self, action: #selector(handleFinish), for: .touchUpInside)
+        bottomPanel.addSubview(btnFinish)
+
+        let chipsHeight = chipsScrollView.heightAnchor.constraint(equalToConstant: 0)
+        chipsHeightConstraint = chipsHeight
+
+        NSLayoutConstraint.activate([
+            previewContainer.topAnchor.constraint(equalTo: view.topAnchor),
+            previewContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            previewContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            previewContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            guideBox.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+            guideBox.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
+            guideBox.heightAnchor.constraint(equalToConstant: 220),
+            guideBox.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -35),
+
+            topBar.topAnchor.constraint(equalTo: view.topAnchor),
+            topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            btnClose.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
+            btnClose.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 12),
+            btnClose.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -12),
+            btnClose.widthAnchor.constraint(equalToConstant: 40),
+            btnClose.heightAnchor.constraint(equalToConstant: 40),
+
+            btnTorch.centerYAnchor.constraint(equalTo: btnClose.centerYAnchor),
+            btnTorch.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -12),
+            btnTorch.heightAnchor.constraint(equalToConstant: 36),
+
+            titleLabel.centerYAnchor.constraint(equalTo: btnClose.centerYAnchor),
+            titleLabel.leadingAnchor.constraint(equalTo: btnClose.trailingAnchor, constant: 8),
+            titleLabel.trailingAnchor.constraint(equalTo: btnTorch.leadingAnchor, constant: -8),
+
+            bottomPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bottomPanel.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bottomPanel.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            statusBanner.topAnchor.constraint(equalTo: bottomPanel.topAnchor, constant: 14),
+            statusBanner.leadingAnchor.constraint(equalTo: bottomPanel.leadingAnchor, constant: 16),
+            statusBanner.trailingAnchor.constraint(equalTo: bottomPanel.trailingAnchor, constant: -16),
+            statusBanner.heightAnchor.constraint(greaterThanOrEqualToConstant: 38),
+
+            chipsScrollView.topAnchor.constraint(equalTo: statusBanner.bottomAnchor, constant: 10),
+            chipsScrollView.leadingAnchor.constraint(equalTo: bottomPanel.leadingAnchor, constant: 16),
+            chipsScrollView.trailingAnchor.constraint(equalTo: bottomPanel.trailingAnchor, constant: -16),
+            chipsHeight,
+
+            chipsStackView.topAnchor.constraint(equalTo: chipsScrollView.topAnchor),
+            chipsStackView.leadingAnchor.constraint(equalTo: chipsScrollView.leadingAnchor),
+            chipsStackView.trailingAnchor.constraint(equalTo: chipsScrollView.trailingAnchor),
+            chipsStackView.bottomAnchor.constraint(equalTo: chipsScrollView.bottomAnchor),
+            chipsStackView.heightAnchor.constraint(equalTo: chipsScrollView.heightAnchor),
+
+            btnFinish.topAnchor.constraint(equalTo: chipsScrollView.bottomAnchor, constant: 12),
+            btnFinish.leadingAnchor.constraint(equalTo: bottomPanel.leadingAnchor, constant: 16),
+            btnFinish.trailingAnchor.constraint(equalTo: bottomPanel.trailingAnchor, constant: -16),
+            btnFinish.heightAnchor.constraint(equalToConstant: 48),
+            btnFinish.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14)
+        ])
+    }
+
+    private func setupCamera() {
+        captureSession.beginConfiguration()
+        captureSession.sessionPreset = .hd1280x720
+
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+              let input = try? AVCaptureDeviceInput(device: device),
+              captureSession.canAddInput(input) else {
+            captureSession.commitConfiguration()
+            return
+        }
+
+        videoDevice = device
+        captureSession.addInput(input)
+
+        // Enable continuous auto-focus
+        if device.isFocusModeSupported(.continuousAutoFocus) {
+            try? device.lockForConfiguration()
+            device.focusMode = .continuousAutoFocus
+            device.unlockForConfiguration()
+        }
+
+        let videoOutput = AVCaptureVideoDataOutput()
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        videoOutput.setSampleBufferDelegate(self, queue: videoOutputQueue)
+        if captureSession.canAddOutput(videoOutput) {
+            captureSession.addOutput(videoOutput)
+        }
+
+        captureSession.commitConfiguration()
+
+        let layer = AVCaptureVideoPreviewLayer(session: captureSession)
+        layer.videoGravity = .resizeAspectFill
+        layer.frame = previewContainer.bounds
+        previewContainer.layer.addSublayer(layer)
+        previewLayer = layer
+    }
+
+    private func setTorch(_ enabled: Bool) {
+        guard let device = videoDevice, device.hasTorch else { return }
+        do {
+            try device.lockForConfiguration()
+            if enabled {
+                try device.setTorchModeOn(level: AVCaptureDevice.maxAvailableTorchLevel)
+            } else {
+                device.torchMode = .off
+            }
+            device.unlockForConfiguration()
+            torchEnabled = enabled
+        } catch {
+            // ignore
+        }
+    }
+
+    @objc private func handleToggleTorch() {
+        guard let device = videoDevice, device.hasTorch else { return }
+        let nextState = !torchEnabled
+        setTorch(nextState)
+        btnTorch.setTitle(torchEnabled ? "Fener Açık" : "Fener", for: .normal)
+        btnTorch.backgroundColor = torchEnabled
+            ? UIColor(red: 0xd9/255.0, green: 0x77/255.0, blue: 0x06/255.0, alpha: 1.0)
+            : UIColor.white.withAlphaComponent(0.2)
+    }
+
+    @objc private func handleClose() {
+        dismiss(animated: true)
+    }
+
+    @objc private func handleFinish() {
+        let result = scannedTckns
+        dismiss(animated: true) { [weak self] in
+            self?.onComplete?(result)
+        }
+    }
+
+    // MARK: - AVCaptureVideoDataOutputSampleBufferDelegate
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if isProcessingFrame { return }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        isProcessingFrame = true
+
+        let request = VNRecognizeTextRequest { [weak self] req, _ in
+            defer { self?.isProcessingFrame = false }
+            guard let self = self,
+                  let observations = req.results as? [VNRecognizedTextObservation] else { return }
+
+            var combinedText = ""
+            for obs in observations {
+                if let top = obs.topCandidates(1).first {
+                    combinedText += top.string + "\n"
+                }
+            }
+            if !combinedText.isEmpty {
+                self.processRecognizedText(combinedText)
+            }
+        }
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            isProcessingFrame = false
+        }
+    }
+
+    private func processRecognizedText(_ rawText: String) {
+        guard let regex = tcknRegex else { return }
+        let nsRange = NSRange(rawText.startIndex..<rawText.endIndex, in: rawText)
+        let matches = regex.matches(in: rawText, options: [], range: nsRange)
+
+        var foundValid: String?
+        for match in matches {
+            if let range = Range(match.range(at: 1), in: rawText) {
+                let candidate = String(rawText[range])
+                if IdScannerViewController.isValidTckn(candidate) {
+                    foundValid = candidate
+                    break
+                }
+            }
+        }
+
+        guard let tckn = foundValid else { return }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+
+            if self.scannedSet.contains(tckn) {
+                let now = Date().timeIntervalSince1970
+                if now - self.lastDuplicateNoticeTime > 2.0 {
+                    self.lastDuplicateNoticeTime = now
+                    self.statusBanner.text = "Bu kimlik zaten eklendi (\(tckn)) — Sıradakini gösterin"
+                    self.statusBanner.backgroundColor = UIColor(red: 0xb4/255.0, green: 0x53/255.0, blue: 0x09/255.0, alpha: 1.0)
+                }
+                return
+            }
+
+            // 2-frame consecutive stability check
+            if tckn == self.lastCandidateTckn {
+                self.consecutiveMatchCount += 1
+            } else {
+                self.lastCandidateTckn = tckn
+                self.consecutiveMatchCount = 1
+            }
+
+            if self.consecutiveMatchCount >= 2 {
+                self.lastCandidateTckn = nil
+                self.consecutiveMatchCount = 0
+                self.scannedSet.insert(tckn)
+                self.scannedTckns.append(tckn)
+                self.lastDuplicateNoticeTime = Date().timeIntervalSince1970
+
+                self.triggerFeedback()
+                self.statusBanner.text = "✓ \(tckn) eklendi! Sıradaki kimliği gösterin..."
+                self.statusBanner.backgroundColor = UIColor(red: 0x05/255.0, green: 0x96/255.0, blue: 0x69/255.0, alpha: 1.0)
+                self.refreshChipsUI()
+            }
+        }
+    }
+
+    static func isValidTckn(_ tckn: String) -> Bool {
+        let chars = Array(tckn)
+        if chars.count != 11 || chars[0] == "0" { return false }
+        var d: [Int] = []
+        d.reserveCapacity(11)
+        for c in chars {
+            guard let digit = c.wholeNumberValue else { return false }
+            d.append(digit)
+        }
+        let oddSum = d[0] + d[2] + d[4] + d[6] + d[8]
+        let evenSum = d[1] + d[3] + d[5] + d[7]
+        var tenth = ((oddSum * 7) - evenSum) % 10
+        if tenth < 0 { tenth += 10 }
+        if tenth != d[9] { return false }
+        let total = d[0..<10].reduce(0, +)
+        return (total % 10) == d[10]
+    }
+
+    private func triggerFeedback() {
+        let generator = UINotificationFeedbackGenerator()
+        generator.notificationOccurred(.success)
+        AudioServicesPlaySystemSound(1057)
+    }
+
+    private func refreshChipsUI() {
+        for sub in chipsStackView.arrangedSubviews {
+            chipsStackView.removeArrangedSubview(sub)
+            sub.removeFromSuperview()
+        }
+
+        if scannedTckns.isEmpty {
+            chipsScrollView.isHidden = true
+            chipsHeightConstraint?.constant = 0
+            btnFinish.isEnabled = false
+            btnFinish.setTitle("Kimlik Bekleniyor...", for: .normal)
+            btnFinish.setTitleColor(UIColor(red: 0x94/255.0, green: 0xa3/255.0, blue: 0xb8/255.0, alpha: 1.0), for: .normal)
+            btnFinish.backgroundColor = UIColor(red: 0x33/255.0, green: 0x41/255.0, blue: 0x55/255.0, alpha: 1.0)
+            return
+        }
+
+        chipsScrollView.isHidden = false
+        chipsHeightConstraint?.constant = 36
+
+        for (idx, tc) in scannedTckns.enumerated() {
+            let chipBtn = UIButton(type: .system)
+            chipBtn.setTitle("#\(idx + 1)  \(tc)  ✕", for: .normal)
+            chipBtn.setTitleColor(.white, for: .normal)
+            chipBtn.titleLabel?.font = .monospacedSystemFont(ofSize: 12, weight: .bold)
+            chipBtn.backgroundColor = UIColor(red: 0x1e/255.0, green: 0x29/255.0, blue: 0x3b/255.0, alpha: 1.0)
+            chipBtn.layer.cornerRadius = 10
+            chipBtn.layer.borderWidth = 1
+            chipBtn.layer.borderColor = UIColor(red: 0x63/255.0, green: 0x66/255.0, blue: 0xf1/255.0, alpha: 1.0).cgColor
+            chipBtn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+            chipBtn.tag = idx
+            chipBtn.addTarget(self, action: #selector(handleRemoveChip(_:)), for: .touchUpInside)
+            chipsStackView.addArrangedSubview(chipBtn)
+        }
+
+        btnFinish.isEnabled = true
+        btnFinish.setTitle("Tamam — \(scannedTckns.count) Kimliği Aktar", for: .normal)
+        btnFinish.setTitleColor(.white, for: .normal)
+        btnFinish.backgroundColor = UIColor(red: 0x4f/255.0, green: 0x46/255.0, blue: 0xe5/255.0, alpha: 1.0)
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let rightOffset = max(0, self.chipsScrollView.contentSize.width - self.chipsScrollView.bounds.width)
+            self.chipsScrollView.setContentOffset(CGPoint(x: rightOffset, y: 0), animated: true)
+        }
+    }
+
+    @objc private func handleRemoveChip(_ sender: UIButton) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < scannedTckns.count else { return }
+        let removed = scannedTckns.remove(at: idx)
+        scannedSet.remove(removed)
+        refreshChipsUI()
     }
 }
